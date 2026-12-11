@@ -1,14 +1,19 @@
 #include <linux/capability.h>
 #include <linux/cred.h>
+#include <linux/kallsyms.h>
+#include <linux/mm.h>
+#include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/kprobes.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs.h>
 #include <linux/susfs_def.h>
 #endif
 
+#include <linux/vmalloc.h>
 #include <linux/thread_info.h>
 #include "uapi/supercall.h"
 #include "supercall/internal.h"
@@ -40,6 +45,8 @@
 #include "sulog/event.h"
 #include "sulog/fd.h"
 #include "supercall/supercall.h"
+#include "infra/symbol_resolver.h"
+#include "preinit/preinit.h"
 
 static int do_grant_root(void __user *arg)
 {
@@ -78,6 +85,10 @@ static int do_get_info(void __user *arg)
     }
     if (ksu_late_loaded) {
         cmd.flags |= KSU_GET_INFO_FLAG_LATE_LOAD;
+    }
+    // preinit can not execute in late_load mode
+    else if (ksu_preinit_enabled_param()) {
+        cmd.flags |= KSU_GET_INFO_FLAG_PREINIT;
     }
     cmd.features = KSU_FEATURE_MAX;
     cmd.uapi_version = KERNEL_SU_UAPI_VERSION;
@@ -138,6 +149,7 @@ static int do_get_info_legacy(void __user *arg)
 
 static int do_report_event(void __user *arg)
 {
+    static bool services_started = false;
     struct ksu_report_event_cmd cmd;
 
     if (copy_from_user(&cmd, arg, sizeof(cmd))) {
@@ -147,6 +159,9 @@ static int do_report_event(void __user *arg)
     switch (cmd.event) {
     case EVENT_POST_FS_DATA: {
         static bool post_fs_data_lock = false;
+
+        // Reset for emulated soft reboot
+        services_started = false;
         if (!post_fs_data_lock) {
             post_fs_data_lock = true;
             if (ksu_late_loaded) {
@@ -178,6 +193,15 @@ static int do_report_event(void __user *arg)
         pr_info("module mounted!\n");
         on_module_mounted();
         break;
+    }
+    case EVENT_SERVICES: {
+        if (services_started) {
+            pr_info("services already started, skipping\n");
+            return 0;
+        }
+        services_started = true;
+        pr_info("services triggered\n");
+        return 1;
     }
     default:
         break;
@@ -325,7 +349,7 @@ static int do_uid_granted_root(void __user *arg)
         return -EFAULT;
     }
 
-    cmd.granted = ksu_is_allow_uid_for_current(cmd.uid);
+    cmd.granted = ksu_is_uid_granted_root(cmd.uid);
 
     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
         pr_err("uid_granted_root: copy_to_user failed\n");
@@ -434,7 +458,7 @@ static int do_set_app_profile(void __user *arg)
 static int do_get_feature(void __user *arg)
 {
     struct ksu_get_feature_cmd cmd;
-    bool supported;
+    bool supported = false;
     int ret;
 
     if (copy_from_user(&cmd, arg, sizeof(cmd))) {
@@ -443,7 +467,13 @@ static int do_get_feature(void __user *arg)
     }
 
     ret = ksu_get_feature(cmd.feature_id, &cmd.value, &supported);
-    cmd.supported = supported ? 1 : 0;
+    cmd.supported = 0;
+    if (supported) {
+        cmd.supported |= KSU_FEATURE_FLAG_SUPPORTED;
+        if (ksu_feature_is_forced(cmd.feature_id)) {
+            cmd.supported |= KSU_FEATURE_FLAG_FORCED;
+        }
+    }
 
     if (ret && supported) {
         pr_err("get_feature: failed for feature %u: %d\n", cmd.feature_id, ret);
@@ -872,6 +902,90 @@ static int do_disable_escape_to_root(void __user *arg)
     return 0;
 }
 
+/*
+ * Resolve symbols of the running kernel image, exported or not, matching
+ * them like ksuinit's /proc/kallsyms walk. Userspace uses this to bind a
+ * module's undefined symbols before init_module, so the kernel never parses
+ * the module ELF itself.
+ */
+static int do_lookup_symbols(void __user *arg)
+{
+    struct ksu_lookup_symbols_cmd cmd;
+    const u64 __user *unames;
+    u64 __user *uaddrs;
+    char **names;
+    unsigned long *addrs;
+    int ret = 0;
+    u32 i;
+
+    if (copy_from_user(&cmd, arg, sizeof(cmd)))
+        return -EFAULT;
+
+    if (cmd.flags) {
+        pr_err("lookup_symbols: unsupported flags 0x%x\n", cmd.flags);
+        return -EINVAL;
+    }
+    if (!cmd.count || cmd.count > KSU_LOOKUP_SYMBOLS_MAX)
+        return -EINVAL;
+
+    // TODO overflow check backport
+    names = vzalloc(cmd.count * sizeof(*names));
+    if (!names) {
+        return -ENOMEM;
+    }
+
+    addrs = vzalloc(cmd.count * sizeof(*addrs));
+    if (!addrs) {
+        vfree(names);
+        return -ENOMEM;
+    }
+
+    unames = (const u64 __user *)(uintptr_t)cmd.names;
+    uaddrs = (u64 __user *)(uintptr_t)cmd.addrs;
+    for (i = 0; i < cmd.count; i++) {
+        u64 uname;
+        char *name;
+
+        if (get_user(uname, unames + i)) {
+            ret = -EFAULT;
+            goto out;
+        }
+        name = strndup_user((const char __user *)(uintptr_t)uname, KSYM_NAME_LEN);
+        if (IS_ERR(name)) {
+            // An overlong name cannot be a kernel symbol: report it missing.
+            if (PTR_ERR(name) == -EINVAL)
+                continue;
+            ret = PTR_ERR(name);
+            goto out;
+        }
+        if (!*name) {
+            kfree(name);
+            continue;
+        }
+        names[i] = name;
+    }
+
+    ret = ksu_lookup_kernel_symbols((const char *const *)names, addrs, cmd.count);
+    if (ret < 0)
+        goto out;
+
+    for (i = 0; i < cmd.count; i++) {
+        if (put_user((u64)addrs[i], uaddrs + i)) {
+            ret = -EFAULT;
+            goto out;
+        }
+    }
+
+out:
+    if (names) {
+        for (i = 0; i < cmd.count; i++)
+            kfree(names[i]);
+    }
+    vfree(names);
+    vfree(addrs);
+    return ret;
+}
+
 // 100. GET_FULL_VERSION - Get full version string
 static int do_get_full_version(void __user *arg)
 {
@@ -1004,6 +1118,10 @@ int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
         susfs_add_sus_path_loop(arg);
         return 0;
     }
+    case CMD_SUSFS_SET_SUS_PATH_UID_FILTER: {
+        susfs_set_sus_path_uid_filter(arg);
+        return 0;
+    }
 #endif //#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
     case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS: {
@@ -1055,6 +1173,12 @@ int ksu_handle_susfs_cmd(unsigned int cmd, void __user **arg)
         return 0;
     }
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+    case CMD_SUSFS_SET_PRIORITY_UID_FILTER: {
+        susfs_set_priority_uid_filter(arg);
+        return 0;
+    }
+#endif // CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
     case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING: {
         susfs_set_avc_log_spoofing(arg);
         return 0;
@@ -1153,8 +1277,8 @@ int ksu_try_handle_toolkit_cmd(int magic2, unsigned int cmd, void __user **arg)
         if (original_release_buf[0] == '\0') {
             struct new_utsname *u_curr = utsname();
             // we save current version as the original before modifying
-            strncpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
-            strncpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
+            strscpy(original_release_buf, u_curr->release, sizeof(original_release_buf));
+            strscpy(original_version_buf, u_curr->version, sizeof(original_version_buf));
             pr_info("handle_toolkit_cmd: original uname saved: %s %s\n", original_release_buf, original_version_buf);
         }
 
@@ -1171,8 +1295,8 @@ int ksu_try_handle_toolkit_cmd(int magic2, unsigned int cmd, void __user **arg)
         struct new_utsname *u = utsname();
 
         down_write(&uts_sem);
-        strncpy(u->release, release_buf, sizeof(u->release));
-        strncpy(u->version, version_buf, sizeof(u->version));
+        strscpy_pad(u->release, release_buf, sizeof(u->release));
+        strscpy_pad(u->version, version_buf, sizeof(u->version));
         up_write(&uts_sem);
 
         // we write our confirmation on **
@@ -1198,17 +1322,17 @@ int ksu_try_handle_toolkit_cmd(int magic2, unsigned int cmd, void __user **arg)
 // IOCTL handlers mapping table
 // clang-format off
 static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
-    {
-        .cmd = KSU_IOCTL_GRANT_ROOT,
-        .name = "GRANT_ROOT",
-        .handler = do_grant_root,
-        .perm_check = allowed_for_su
+    { 
+        .cmd = KSU_IOCTL_GRANT_ROOT, 
+        .name = "GRANT_ROOT", 
+        .handler = do_grant_root, 
+        .perm_check = allowed_for_su 
     },
-    {
-        .cmd = KSU_IOCTL_GET_INFO,
-        .name = "GET_INFO",
-        .handler = do_get_info,
-        .perm_check = always_allow
+    { 
+        .cmd = KSU_IOCTL_GET_INFO, 
+        .name = "GET_INFO", 
+        .handler = do_get_info, 
+        .perm_check = always_allow 
     },
     {
         .cmd = KSU_IOCTL_GET_INFO_LEGACY,
@@ -1216,120 +1340,120 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .handler = do_get_info_legacy,
         .perm_check = always_allow
     },
-    {
-        .cmd = KSU_IOCTL_REPORT_EVENT,
-        .name = "REPORT_EVENT",
-        .handler = do_report_event,
-        .perm_check = only_root
+    { 
+        .cmd = KSU_IOCTL_REPORT_EVENT, 
+        .name = "REPORT_EVENT", 
+        .handler = do_report_event, 
+        .perm_check = only_root 
     },
-    {
-        .cmd = KSU_IOCTL_SET_SEPOLICY,
-        .name = "SET_SEPOLICY",
-        .handler = do_set_sepolicy,
-        .perm_check = only_root
+    { 
+        .cmd = KSU_IOCTL_SET_SEPOLICY, 
+        .name = "SET_SEPOLICY", 
+        .handler = do_set_sepolicy, 
+        .perm_check = only_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_CHECK_SAFEMODE,
         .name = "CHECK_SAFEMODE",
         .handler = do_check_safemode,
-        .perm_check = always_allow
+        .perm_check = always_allow 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_GET_ALLOW_LIST,
         .name = "GET_ALLOW_LIST",
         .handler = do_get_allow_list,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_GET_DENY_LIST,
         .name = "GET_DENY_LIST",
         .handler = do_get_deny_list,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_NEW_GET_ALLOW_LIST,
         .name = "NEW_GET_ALLOW_LIST",
         .handler = do_new_get_allow_list,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_NEW_GET_DENY_LIST,
         .name = "NEW_GET_DENY_LIST",
         .handler = do_new_get_deny_list,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_UID_GRANTED_ROOT,
         .name = "UID_GRANTED_ROOT",
         .handler = do_uid_granted_root,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_UID_SHOULD_UMOUNT,
         .name = "UID_SHOULD_UMOUNT",
         .handler = do_uid_should_umount,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_GET_MANAGER_APPID,
         .name = "GET_MANAGER_APPID",
         .handler = do_get_manager_appid,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_GET_APP_PROFILE,
         .name = "GET_APP_PROFILE",
         .handler = do_get_app_profile,
-        .perm_check = only_manager
+        .perm_check = only_manager 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_SET_APP_PROFILE,
         .name = "SET_APP_PROFILE",
         .handler = do_set_app_profile,
-        .perm_check = only_manager
+        .perm_check = only_manager 
     },
-    {
-        .cmd = KSU_IOCTL_GET_FEATURE,
-        .name = "GET_FEATURE",
-        .handler = do_get_feature,
-        .perm_check = manager_or_root
+    { 
+        .cmd = KSU_IOCTL_GET_FEATURE, 
+        .name = "GET_FEATURE", 
+        .handler = do_get_feature, 
+        .perm_check = manager_or_root 
     },
-    {
-        .cmd = KSU_IOCTL_SET_FEATURE,
-        .name = "SET_FEATURE",
-        .handler = do_set_feature,
-        .perm_check = manager_or_root
+    { 
+        .cmd = KSU_IOCTL_SET_FEATURE, 
+        .name = "SET_FEATURE", 
+        .handler = do_set_feature, 
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_GET_WRAPPER_FD,
         .name = "GET_WRAPPER_FD",
         .handler = do_get_wrapper_fd,
         .perm_check = manager_or_root,
         .allow_su_session = true
     },
-    {
-        .cmd = KSU_IOCTL_MANAGE_MARK,
-        .name = "MANAGE_MARK",
-        .handler = do_manage_mark,
-        .perm_check = manager_or_root
+    { 
+        .cmd = KSU_IOCTL_MANAGE_MARK, 
+        .name = "MANAGE_MARK", 
+        .handler = do_manage_mark, 
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_NUKE_EXT4_SYSFS,
         .name = "NUKE_EXT4_SYSFS",
         .handler = do_nuke_ext4_sysfs,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_MANAGE_TRY_UMOUNT,
         .name = "MANAGE_TRY_UMOUNT",
         .handler = manage_try_umount,
-        .perm_check = manager_or_root
+        .perm_check = manager_or_root 
     },
-    {
-        .cmd = KSU_IOCTL_SET_INIT_PGRP,
-        .name = "SET_INIT_PGRP",
-        .handler = do_set_init_pgrp,
-        .perm_check = only_root
+    { 
+        .cmd = KSU_IOCTL_SET_INIT_PGRP, 
+        .name = "SET_INIT_PGRP", 
+        .handler = do_set_init_pgrp, 
+        .perm_check = only_root 
     },
     {
         .cmd = KSU_IOCTL_GET_SULOG_FD,
@@ -1344,42 +1468,48 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .perm_check = only_root,
         .allow_su_session = true
     },
-    // downstream begin
     {
+        .cmd = KSU_IOCTL_LOOKUP_SYMBOLS,
+        .name = "LOOKUP_SYMBOLS",
+        .handler = do_lookup_symbols,
+        .perm_check = only_root
+    },
+    // downstream begin
+    { 
         .cmd = KSU_IOCTL_GET_FULL_VERSION,
         .name = "GET_FULL_VERSION",
         .handler = do_get_full_version,
-        .perm_check = always_allow
+        .perm_check = always_allow 
     },
-    {
-        .cmd = KSU_IOCTL_HOOK_TYPE,
-        .name = "GET_HOOK_TYPE",
-        .handler = do_get_hook_type,
-        .perm_check = manager_or_root
+    { 
+        .cmd = KSU_IOCTL_HOOK_TYPE, 
+        .name = "GET_HOOK_TYPE", 
+        .handler = do_get_hook_type, 
+        .perm_check = manager_or_root 
     },
-    {
+    { 
         .cmd = KSU_IOCTL_DYNAMIC_MANAGER,
         .name = "SET_DYNAMIC_MANAGER",
         .handler = do_dynamic_manager,
-        .perm_check = only_root
+        .perm_check = only_root 
     },
-    {
-        .cmd = KSU_IOCTL_GET_MANAGERS,
-        .name = "GET_MANAGERS",
-        .handler = do_get_managers,
-        .perm_check = manager_or_root
+    { 
+        .cmd = KSU_IOCTL_GET_MANAGERS, 
+        .name = "GET_MANAGERS", 
+        .handler = do_get_managers, 
+        .perm_check = manager_or_root 
     },
-    {
-        .cmd = KSU_IOCTL_GET_KERNEL_PATCH_IMPLEMENT,
-        .name = "GET_KERNEL_PATCH_IMPLEMENT",
-        .handler = do_get_kernel_patch_implement,
-        .perm_check = manager_or_root
+    { 
+        .cmd = KSU_IOCTL_GET_KERNEL_PATCH_IMPLEMENT, 
+        .name = "GET_KERNEL_PATCH_IMPLEMENT", 
+        .handler = do_get_kernel_patch_implement, 
+        .perm_check = manager_or_root 
     },
-    {
-        .cmd = 0,
-        .name = NULL,
-        .handler = NULL,
-        .perm_check = NULL
+    { 
+        .cmd = 0, 
+        .name = NULL, 
+        .handler = NULL, 
+        .perm_check = NULL 
     } // Sentine
 };
 // clang-format on
