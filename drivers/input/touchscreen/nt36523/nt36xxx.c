@@ -2326,6 +2326,13 @@ nvt_set_pen_enable_out:
 	return ret;
 }
 
+/* Caller holds ts->lock; retain the existing charge/suspend gate. */
+void nvt_restore_pen_state(void)
+{
+	if (ts && ts->pen_support)
+		disable_pen_input_device(false);
+}
+
 static int nvt_pen_charge_state_notifier_callback(struct notifier_block *self, unsigned long event, void *data) {
 	ts->pen_is_charge = !!event;
 	release_pen_event();
@@ -3055,15 +3062,11 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->gesture_command_delayed = -1;
 	init_completion(&ts->dev_pm_suspend_completion);
 	ts->fw_debug = false;
-	ts->fw_mode_requested = NVT_TOUCH_FW_MODERN;
+	ts->fw_mode_requested = NVT_TOUCH_FW_MIUI125;
 	ts->fw_mode_applied = NVT_TOUCH_FW_MODERN;
 	ts->fw_mode_applied_valid = false;
 
-#ifdef CONFIG_FACTORY_BUILD
 	ts->pen_input_dev_enable = 1;
-#else
-	ts->pen_input_dev_enable = 0;
-#endif
 
 #if BOOT_UPDATE_FIRMWARE
 	nvt_fwu_wq = alloc_workqueue("nvt_fwu_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
@@ -3074,7 +3077,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 	INIT_DELAYED_WORK(&ts->nvt_fwu_work, Boot_Update_Firmware);
 	// please make sure boot update start after display reset(RESX) sequence
-	queue_delayed_work(nvt_fwu_wq, &ts->nvt_fwu_work, msecs_to_jiffies(14000));
+	queue_delayed_work(nvt_fwu_wq, &ts->nvt_fwu_work, msecs_to_jiffies(2000));
 #endif
 
 	NVT_LOG("NVT_TOUCH_ESD_PROTECT is %d\n", NVT_TOUCH_ESD_PROTECT);

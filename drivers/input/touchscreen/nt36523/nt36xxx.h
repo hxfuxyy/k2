@@ -288,6 +288,7 @@ void nvt_fw_crc_enable(void);
 void nvt_tx_auto_copy_mode(void);
 void nvt_set_dbgfw_status(bool enable);
 void nvt_match_fw(void);
+void nvt_restore_pen_state(void);
 int32_t nvt_update_firmware(const char *firmware_name);
 int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state);
 int32_t nvt_get_fw_info(void);
