@@ -100,6 +100,7 @@ enum print_reason {
 #define THERMAL_THROTTLE_VOTER		"THERMAL_THROTTLE_VOTER"
 #define VOUT_VOTER			"VOUT_VOTER"
 #define DR_SWAP_VOTER			"DR_SWAP_VOTER"
+#define CHG_LIMIT_VOTER			"CHG_LIMIT_VOTER"
 #define USB_SUSPEND_VOTER		"USB_SUSPEND_VOTER"
 #define CHARGER_TYPE_VOTER		"CHARGER_TYPE_VOTER"
 #define HDC_IRQ_VOTER			"HDC_IRQ_VOTER"
@@ -957,6 +958,10 @@ struct smb_charger {
 	int			ffc_low_tbat;
 	int			ffc_high_tbat;
 	bool			slowly_charging;
+	int			charge_limit_soc;
+	int			charge_limit_active;
+	struct delayed_work	charge_limit_work;
+	struct mutex		charge_limit_lock;
 	bool			already_start_step_charge_work;
 	bool			bq_input_suspend;
 

@@ -3147,6 +3147,134 @@ static int smb5_init_batt_psy(struct smb5 *chip)
 	return rc;
 }
 
+#define CHARGE_LIMIT_HYST	2
+#define CHARGE_LIMIT_POLL_MS	5000
+
+static void smb5_charge_limit_set_hold(struct smb_charger *chg, bool hold)
+{
+	vote(chg->chg_disable_votable, CHG_LIMIT_VOTER, hold, 0);
+	if (hold)
+		pr_info("charge limit: holding at %d%%\n", chg->charge_limit_soc);
+	else
+		pr_info("charge limit: released\n");
+	if (chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+}
+
+static void smb5_charge_limit_eval(struct smb_charger *chg)
+{
+	union power_supply_propval pval = {0, };
+	int limit = chg->charge_limit_soc;
+
+	if (limit <= 0) {
+		if (chg->charge_limit_active == 1)
+			smb5_charge_limit_set_hold(chg, false);
+		chg->charge_limit_active = 0;
+		return;
+	}
+
+	if (smblib_get_prop_batt_capacity(chg, &pval) < 0)
+		return;
+
+	if (chg->charge_limit_active != 1 && pval.intval >= limit) {
+		chg->charge_limit_active = 1;
+		smb5_charge_limit_set_hold(chg, true);
+	} else if (chg->charge_limit_active == 1 &&
+			pval.intval <= limit - CHARGE_LIMIT_HYST) {
+		chg->charge_limit_active = -1;
+		smb5_charge_limit_set_hold(chg, false);
+	} else if (chg->charge_limit_active == 0) {
+		chg->charge_limit_active = -1;
+	}
+}
+
+static void smb5_charge_limit_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					charge_limit_work.work);
+
+	mutex_lock(&chg->charge_limit_lock);
+	smb5_charge_limit_eval(chg);
+	mutex_unlock(&chg->charge_limit_lock);
+	if (chg->charge_limit_soc > 0)
+		schedule_delayed_work(&chg->charge_limit_work,
+				msecs_to_jiffies(CHARGE_LIMIT_POLL_MS));
+}
+
+static ssize_t charge_limit_soc_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", chip->chg.charge_limit_soc);
+}
+
+static ssize_t charge_limit_soc_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+	struct smb_charger *chg = &chip->chg;
+	int val, rc;
+
+	rc = kstrtoint(buf, 0, &val);
+	if (rc < 0)
+		return rc;
+	if (val < 0 || val > 100)
+		return -EINVAL;
+	if (val == 100)
+		val = 0;
+
+	cancel_delayed_work_sync(&chg->charge_limit_work);
+	mutex_lock(&chg->charge_limit_lock);
+	if (val != chg->charge_limit_soc && chg->charge_limit_active == 1) {
+		chg->charge_limit_active = 0;
+		smb5_charge_limit_set_hold(chg, false);
+	}
+	chg->charge_limit_soc = val;
+	smb5_charge_limit_eval(chg);
+	mutex_unlock(&chg->charge_limit_lock);
+	if (val > 0)
+		schedule_delayed_work(&chg->charge_limit_work,
+				msecs_to_jiffies(CHARGE_LIMIT_POLL_MS));
+	return count;
+}
+static DEVICE_ATTR_RW(charge_limit_soc);
+
+static ssize_t charge_limit_active_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", chip->chg.charge_limit_active);
+}
+static DEVICE_ATTR_RO(charge_limit_active);
+
+static struct attribute *smb5_charge_limit_attrs[] = {
+	&dev_attr_charge_limit_soc.attr,
+	&dev_attr_charge_limit_active.attr,
+	NULL,
+};
+
+static const struct attribute_group smb5_charge_limit_group = {
+	.attrs = smb5_charge_limit_attrs,
+};
+
+static int smb5_init_charge_limit(struct smb_charger *chg)
+{
+	mutex_init(&chg->charge_limit_lock);
+	INIT_DELAYED_WORK(&chg->charge_limit_work, smb5_charge_limit_work);
+	chg->charge_limit_soc = 0;
+	chg->charge_limit_active = 0;
+	return sysfs_create_group(&chg->dev->kobj, &smb5_charge_limit_group);
+}
+
+static void smb5_deinit_charge_limit(struct smb_charger *chg)
+{
+	sysfs_remove_group(&chg->dev->kobj, &smb5_charge_limit_group);
+	cancel_delayed_work_sync(&chg->charge_limit_work);
+	vote(chg->chg_disable_votable, CHG_LIMIT_VOTER, false, 0);
+}
+
 /********************************
  * DUAL-ROLE CLASS REGISTRATION *
  ********************************/
@@ -4972,6 +5100,10 @@ static int smb5_probe(struct platform_device *pdev)
 		goto cleanup;
 	}
 
+	rc = smb5_init_charge_limit(chg);
+	if (rc < 0)
+		pr_err("Couldn't create charge limit nodes rc=%d\n", rc);
+
 	/* Register android dual-role class */
 	rc = smb5_init_dual_role_class(chip);
 	if (rc < 0) {
@@ -5039,6 +5171,7 @@ static int smb5_remove(struct platform_device *pdev)
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,
 				BC1P2_SRC_DETECT_BIT, BC1P2_SRC_DETECT_BIT);
 
+	smb5_deinit_charge_limit(chg);
 	smb5_free_interrupts(chg);
 	smblib_deinit(chg);
 	platform_set_drvdata(pdev, NULL);

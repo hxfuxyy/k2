@@ -761,6 +761,16 @@ static void usbpd_update_pps_status(struct usbpd_pm *pdpm)
 
 #define TAPER_TIMEOUT	(25000 / PM_WORK_RUN_NORMAL_INTERVAL)
 #define IBUS_CHANGE_TIMEOUT  (2500 / PM_WORK_RUN_NORMAL_INTERVAL)
+static bool usbpd_pm_charge_limit_hold(void)
+{
+	static struct votable *chg_disable;
+
+	if (!chg_disable)
+		chg_disable = find_votable("CHG_DISABLE");
+	return chg_disable &&
+		is_client_vote_enabled(chg_disable, "CHG_LIMIT_VOTER");
+}
+
 static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 {
 	int steps;
@@ -900,6 +910,9 @@ static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 	} else if (pdpm->sw.slowly_charging) {
 		pr_info("slowly charging enabled[%d]\n", pdpm->sw.slowly_charging);
 		return PM_ALGO_RET_SLOWLY_CHARGING;
+} else if (usbpd_pm_charge_limit_hold()) {
+		pr_info("charge limit holding, stop cp\n");
+		return PM_ALGO_RET_SLOWLY_CHARGING;
 	}
 
 	/*check overcharge when it is cool*/
@@ -997,7 +1010,9 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			pr_info("curr_ibus_lmt:%d\n", curr_ibus_lmt);
 		}
 
-		if (pdpm->cp.vbat_volt < pm_config.min_vbat_for_cp) {
+		if (usbpd_pm_charge_limit_hold()) {
+			pr_info("charge limit holding, cp waiting...\n");
+		} else if (pdpm->cp.vbat_volt < pm_config.min_vbat_for_cp) {
 			pr_info("batt_volt %d, waiting...\n", pdpm->cp.vbat_volt);
 		} else if ((pdpm->cp.vbat_volt > pm_config.bat_volt_lp_lmt - 50)
 			|| (capacity >= 95)) {
