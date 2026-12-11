@@ -205,6 +205,8 @@ struct nvt_ts_data {
 	uint8_t y_gang_num;
 	struct input_dev *pen_input_dev;
 	bool pen_input_dev_enable;
+	unsigned long pen_palm_last_seen;
+	bool pen_palm_active;
 	int8_t pen_phys[32];
 	struct workqueue_struct *event_wq;
 	struct work_struct suspend_work;

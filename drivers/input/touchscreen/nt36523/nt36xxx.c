@@ -1677,6 +1677,32 @@ static int32_t nvt_ts_point_data_checksum(uint8_t *buf, uint8_t length)
 #endif /* POINT_DATA_CHECKSUM */
 
 #define POINT_DATA_LEN 65
+#define NVT_PEN_PALM_HOLDOFF_MS 400
+
+/* Ignore finger contacts while a usable pen is in range. Keep a short grace
+ * period across missing pen packets, without changing pen coordinates/pressure.
+ * Caller holds ts->lock; charge notifications can clear the active flag.
+ */
+static bool nvt_pen_palm_update(bool valid_pen_frame)
+{
+	if (!ts->pen_support || !READ_ONCE(ts->pen_input_dev_enable) ||
+	    READ_ONCE(ts->pen_is_charge)) {
+		WRITE_ONCE(ts->pen_palm_active, false);
+		return false;
+	}
+
+	if (valid_pen_frame) {
+		ts->pen_palm_last_seen = jiffies;
+		WRITE_ONCE(ts->pen_palm_active, true);
+	}
+
+	if (READ_ONCE(ts->pen_palm_active) &&
+	    !time_before(jiffies, ts->pen_palm_last_seen +
+			 msecs_to_jiffies(NVT_PEN_PALM_HOLDOFF_MS)))
+		WRITE_ONCE(ts->pen_palm_active, false);
+
+	return READ_ONCE(ts->pen_palm_active);
+}
 /*******************************************************
 Description:
 	Novatek touchscreen work function.
@@ -1709,6 +1735,8 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	uint32_t pen_btn1 = 0;
 	uint32_t pen_btn2 = 0;
 	uint32_t pen_battery = 0;
+	bool valid_pen_frame;
+	bool pen_suppress_palm;
 
 	pm_qos_update_request(&ts->pm_touch_req, 100);
 	pm_qos_update_request(&ts->pm_spi_req, 100);
@@ -1791,9 +1819,19 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 	}
 #endif
 
+	valid_pen_frame = ts->pen_support && point_data[66] == 0x01;
+#if CHECK_PEN_DATA_CHECKSUM
+	if (valid_pen_frame &&
+	    nvt_ts_pen_data_checksum(&point_data[66], PEN_DATA_LEN))
+		valid_pen_frame = false;
+#endif
+	pen_suppress_palm = nvt_pen_palm_update(valid_pen_frame);
 	finger_cnt = 0;
 
-	for (i = 0; i < ts->max_touch_num; i++) {
+	/* Still run slot/key release and input_sync below when suppressing fingers.
+	 * Skipping the whole input block would leave an earlier finger held down.
+	 */
+	for (i = 0; !pen_suppress_palm && i < ts->max_touch_num; i++) {
 		position = 1 + 6 * i;
 		input_id = (uint8_t)(point_data[position + 0] >> 3);
 		if ((input_id == 0) || (input_id > ts->max_touch_num))
@@ -1864,7 +1902,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 #endif /* MT_PROTOCOL_B */
 
 #if TOUCH_KEY_NUM > 0
-	if (point_data[61] == 0xF8) {
+	if (!pen_suppress_palm && point_data[61] == 0xF8) {
 #if NVT_TOUCH_ESD_PROTECT
 		/* update interrupt timer */
 		irq_timer = jiffies;
@@ -2293,6 +2331,9 @@ static int disable_pen_input_device(bool disable) {
 	uint8_t buf[8] = {0};
 	int32_t ret = 0;
 
+	if (ts && disable)
+		WRITE_ONCE(ts->pen_palm_active, false);
+
 	NVT_LOG("++\n");
 	if (!bTouchIsAwake || !ts) {
 		NVT_LOG("touch suspend, stop set pen state %s", disable ? "DISABLE" : "ENABLE");
@@ -2329,12 +2370,15 @@ nvt_set_pen_enable_out:
 /* Caller holds ts->lock; retain the existing charge/suspend gate. */
 void nvt_restore_pen_state(void)
 {
-	if (ts && ts->pen_support)
+	if (ts && ts->pen_support) {
+		WRITE_ONCE(ts->pen_palm_active, false);
 		disable_pen_input_device(false);
+	}
 }
 
 static int nvt_pen_charge_state_notifier_callback(struct notifier_block *self, unsigned long event, void *data) {
 	ts->pen_is_charge = !!event;
+	WRITE_ONCE(ts->pen_palm_active, false);
 	release_pen_event();
 	schedule_work(&ts->pen_charge_state_change_work);
 	return 0;
@@ -3511,6 +3555,7 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	NVT_LOG("suspend start\n");
 
 	bTouchIsAwake = 0;
+	WRITE_ONCE(ts->pen_palm_active, false);
 
 	if (ts->pen_input_dev_enable) {
 		NVT_LOG("if enable pen,will close it");
