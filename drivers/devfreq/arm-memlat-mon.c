@@ -28,6 +28,7 @@
 #include <linux/irq.h>
 #include <linux/cpu_pm.h>
 #include <linux/cpu.h>
+#include <linux/sched.h>
 #include <linux/of_fdt.h>
 #include "governor.h"
 #include "governor_memlat.h"
@@ -189,7 +190,7 @@ static void compute_perf_counters(struct ipi_data *ipd, int cpu)
 static unsigned long get_cnt(struct memlat_hwmon *hw)
 {
 	struct cpu_grp_info *cpu_grp = to_cpu_grp(hw);
-	unsigned long cpus_read_mask, tmp_mask;
+	unsigned long cpus_read_mask, tmp_mask, idle_mask = 0;
 	call_single_data_t csd[NR_CPUS];
 	struct ipi_data ipd;
 	int cpu, this_cpu;
@@ -202,7 +203,13 @@ static unsigned long get_cnt(struct memlat_hwmon *hw)
 	migrate_disable();
 	this_cpu = raw_smp_processor_id();
 	cpus_read_mask = *cpumask_bits(&cpu_grp->cpus);
-	tmp_mask = cpus_read_mask & ~BIT(this_cpu);
+	for_each_cpu(cpu, to_cpumask(&cpus_read_mask)) {
+		if (cpu != this_cpu && idle_cpu(cpu)) {
+			idle_mask |= BIT(cpu);
+			memset(ipd.cnts[cpu], 0, sizeof(ipd.cnts[cpu]));
+		}
+	}
+	tmp_mask = cpus_read_mask & ~BIT(this_cpu) & ~idle_mask;
 	ipd.cpus_left = (atomic_t)ATOMIC_INIT(tmp_mask);
 	for_each_cpu(cpu, to_cpumask(&tmp_mask)) {
 		/*
